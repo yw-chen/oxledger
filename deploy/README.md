@@ -160,7 +160,7 @@ docker compose -f deploy/compose.yaml down -v   # -v 會刪掉資料庫與索引
    OX_SETUP_EMAILS=you@example.com
    ```
 
-   `OX_SETUP_EMAILS`（選用，建議設）限制誰可以開站；不設的話，站上沒有帳號的期間，第一個登入的 Google 帳號就會成為管理員。`OX_GOOGLE_ALLOWED_DOMAINS`（選用）限制只有這些網域的 email 可以登入。
+   `OX_SETUP_EMAILS`（選用，建議設）限制誰可以開站；不設的話，站上沒有帳號的期間，第一個登入的 Google 帳號就會成為管理員。`OX_GOOGLE_ALLOWED_DOMAINS`（選用）限制只有這些網域的 email 可以登入（逗號分隔多個網域）。不用 Docker Compose 直接執行伺服器時，改設環境變數 `OXLEDGER_GOOGLE_ALLOWED_DOMAINS`，格式相同。
 3. 重啟：`docker compose -f deploy/compose.yaml up -d`。伺服器記錄會有 `Google sign-in on`。
 4. 之後幫同事建帳號時帶上 email（不需要密碼）：
 

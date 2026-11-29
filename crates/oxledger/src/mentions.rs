@@ -191,7 +191,7 @@ pub(crate) fn runs<'a>(root: &'a AstNode<'a>) -> Vec<Item<'a>> {
     w.out
 }
 
-fn login_char(c: char) -> bool {
+pub(crate) fn login_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-'
 }
 

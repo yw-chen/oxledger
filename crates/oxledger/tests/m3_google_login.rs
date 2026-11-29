@@ -65,6 +65,30 @@ impl GoogleApi for Fake {
     }
 }
 
+/// A fake Google token endpoint that can serve N concurrent round trips.
+/// Before each start, the test inserts challenge → claims into `map`.
+#[derive(Default)]
+struct ConcurrentFake {
+    // base64url(SHA256(verifier)) → claims
+    map: Mutex<HashMap<String, Value>>,
+}
+
+impl GoogleApi for ConcurrentFake {
+    fn exchange<'a>(&'a self, x: Exchange<'a>) -> Fut<'a, Value> {
+        Box::pin(async move {
+            assert_eq!(x.client_id, CLIENT);
+            assert_eq!(x.client_secret, "secret-1");
+            assert_eq!(x.code, "code-1");
+            let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(x.verifier.as_bytes()));
+            let map = self.map.lock().unwrap();
+            Ok(map
+                .get(&challenge)
+                .cloned()
+                .expect("unknown challenge for PKCE verifier"))
+        })
+    }
+}
+
 fn install(fake: &Arc<Fake>, domains: &[&str], setup: &[&str]) {
     google::install(Some(GoogleSettings {
         client_id: CLIENT.into(),
@@ -537,6 +561,25 @@ async fn google_login_and_site_setup() {
         1
     );
     assert_eq!(count(&pool, "SELECT count(*) FROM setup_tickets").await, 0);
+    // A self-signed-up user has no project membership and belongs to no group.
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM members m JOIN principals p ON p.id = m.principal_id
+              WHERE p.login = 'eve'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM group_members gm JOIN principals p ON p.id = gm.user_id
+              WHERE p.login = 'eve'"
+        )
+        .await,
+        0
+    );
     // The same account again: the same user.
     let cb = round_trip(
         &r,
@@ -571,6 +614,25 @@ async fn google_login_and_site_setup() {
     assert_eq!(
         count(&pool, "SELECT count(*) FROM principals WHERE kind = 'user'").await,
         3
+    );
+    // L2: a '+' in the email local part is stripped; only login_char characters remain.
+    let cb = round_trip(
+        &r,
+        &fake,
+        "/auth/google/start",
+        "sub-tagged",
+        "first+tag@example.com",
+        None,
+    )
+    .await;
+    assert!(cb.cookies.contains_key(SESSION_COOKIE));
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM principals WHERE kind = 'user' AND login = 'firsttag'"
+        )
+        .await,
+        1
     );
 
     // ---- an administrator makes users; Google signs in as them by address.
@@ -917,6 +979,275 @@ async fn google_login_and_site_setup() {
     google::sweep(&pool).await.unwrap();
     assert_eq!(count(&pool, "SELECT count(*) FROM oidc_states").await, 0);
     assert_eq!(count(&pool, "SELECT count(*) FROM setup_tickets").await, 0);
+
+    google::install(None);
+}
+
+/// Runs `accounts.len()` OIDC round trips concurrently, one per `(sub, email)` pair,
+/// all callbacks fired at the same instant behind a barrier.
+async fn concurrent_callbacks(
+    r: &Router,
+    fake: &ConcurrentFake,
+    accounts: &[(String, String)],
+) -> Vec<Resp> {
+    let n = accounts.len();
+    let mut round_trips: Vec<(String, String)> = Vec::with_capacity(n);
+    for (sub, email) in accounts {
+        let s = send(r, "GET", "/auth/google/start", &[], None).await;
+        assert_eq!(s.status, StatusCode::FOUND);
+        let challenge = param(&s.location, "code_challenge");
+        let nonce = param(&s.location, "nonce");
+        let oidc = s.cookie(OIDC_COOKIE);
+        let state = param(&s.location, "state");
+        fake.map
+            .lock()
+            .unwrap()
+            .insert(challenge, claims(sub, email, &nonce));
+        round_trips.push((state, oidc));
+    }
+    let barrier = Arc::new(tokio::sync::Barrier::new(n));
+    let handles: Vec<_> = round_trips
+        .into_iter()
+        .map(|(state, oidc)| {
+            let r = r.clone();
+            let b = barrier.clone();
+            tokio::spawn(async move {
+                b.wait().await;
+                send(
+                    &r,
+                    "GET",
+                    &format!("/auth/google/callback?state={state}&code=code-1"),
+                    &[(OIDC_COOKIE, oidc.as_str())],
+                    None,
+                )
+                .await
+            })
+        })
+        .collect();
+    let mut results = Vec::new();
+    for h in handles {
+        results.push(h.await.unwrap());
+    }
+    results
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn google_sign_up_concurrent_first_sign_in() {
+    const N: usize = 8;
+    let pool = test_pool().await;
+    fresh(&pool).await;
+    let r = router(&pool);
+    // Site needs at least one user so self sign-up (not setup) applies.
+    auth::create_user_with(
+        &pool,
+        NewUser {
+            login: "admin",
+            name: "Admin",
+            password: Some(PW),
+            is_admin: true,
+            email: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let fake = Arc::new(ConcurrentFake::default());
+    google::install(Some(GoogleSettings {
+        client_id: CLIENT.into(),
+        client_secret: "secret-1".into(),
+        allowed_domains: vec![],
+        setup_emails: vec![],
+        api: fake.clone(),
+    }));
+
+    let accounts: Vec<(String, String)> = (0..N)
+        .map(|_| ("sub-race".to_string(), "race@example.com".to_string()))
+        .collect();
+    let results = concurrent_callbacks(&r, &fake, &accounts).await;
+
+    // Every callback must have signed the browser in; none may return an error.
+    for resp in &results {
+        assert_eq!(
+            resp.location,
+            format!("{ORIGIN}/"),
+            "unexpected redirect (google_error?)"
+        );
+        assert!(
+            resp.cookies.contains_key(SESSION_COOKIE),
+            "missing session cookie"
+        );
+    }
+
+    // Exactly one user was created for the concurrent sign-ups.
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM principals WHERE email = 'race@example.com'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM user_identities WHERE subject = 'sub-race'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM user_passwords up
+               JOIN principals p ON p.id = up.user_id
+              WHERE p.email = 'race@example.com'"
+        )
+        .await,
+        1
+    );
+    // Exactly one sign-up audit event.
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM auth_events ae
+               JOIN principals p ON p.id = ae.subject_id
+              WHERE ae.kind = 'google_signed_up' AND p.email = 'race@example.com'"
+        )
+        .await,
+        1
+    );
+    // All N non-revoked sessions belong to the single race user; no duplicate
+    // principal or identity was created.
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM browser_sessions
+              WHERE user_id = (
+                  SELECT id FROM principals
+                   WHERE email = 'race@example.com' AND kind = 'user'
+              ) AND revoked_at IS NULL"
+        )
+        .await,
+        N as i64
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM principals WHERE kind = 'user'").await,
+        2
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM user_identities").await,
+        1
+    );
+
+    google::install(None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn google_sign_up_concurrent_same_email_other_accounts() {
+    const N: usize = 8;
+    let pool = test_pool().await;
+    fresh(&pool).await;
+    let r = router(&pool);
+    auth::create_user_with(
+        &pool,
+        NewUser {
+            login: "admin",
+            name: "Admin",
+            password: Some(PW),
+            is_admin: true,
+            email: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let fake = Arc::new(ConcurrentFake::default());
+    google::install(Some(GoogleSettings {
+        client_id: CLIENT.into(),
+        client_secret: "secret-1".into(),
+        allowed_domains: vec![],
+        setup_emails: vec![],
+        api: fake.clone(),
+    }));
+
+    // Each trip uses a distinct subject but the same address, racing on the
+    // principals_email_key partial unique index. The advisory lock is per
+    // subject so it does not serialize these; the code catches SQLSTATE 23505
+    // and retries once, after which the loser finds the principal by email and
+    // is refused as other_account.
+    let accounts: Vec<(String, String)> = (0..N)
+        .map(|i| (format!("sub-mail-{i}"), "shared@example.com".to_string()))
+        .collect();
+    let results = concurrent_callbacks(&r, &fake, &accounts).await;
+
+    let signed_in_url = format!("{ORIGIN}/");
+    let refused_url = format!("{ORIGIN}/login?google_error=other_account");
+    let mut n_signed_in: usize = 0;
+    let mut n_other_account: usize = 0;
+    for resp in &results {
+        assert_eq!(
+            resp.status,
+            StatusCode::FOUND,
+            "expected 302, got {:?}",
+            resp.status
+        );
+        if resp.location == signed_in_url && resp.cookies.contains_key(SESSION_COOKIE) {
+            n_signed_in += 1;
+        } else if resp.location == refused_url && !resp.cookies.contains_key(SESSION_COOKIE) {
+            n_other_account += 1;
+        } else {
+            panic!(
+                "unexpected outcome: location={:?} cookies={:?}",
+                resp.location,
+                resp.cookies.keys().collect::<Vec<_>>()
+            );
+        }
+    }
+    assert_eq!(n_signed_in, 1, "exactly one sign-in expected");
+    assert_eq!(n_other_account, N - 1, "rest must be other_account");
+
+    // Exactly one principal, one identity, one password row, one audit event;
+    // no orphan principal from a rolled-back attempt.
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM principals WHERE email = 'shared@example.com'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM user_identities WHERE subject LIKE 'sub-mail-%'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM user_passwords up
+               JOIN principals p ON p.id = up.user_id
+              WHERE p.email = 'shared@example.com'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM auth_events ae
+               JOIN principals p ON p.id = ae.subject_id
+              WHERE ae.kind = 'google_signed_up' AND p.email = 'shared@example.com'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM principals WHERE kind = 'user'").await,
+        2
+    );
 
     google::install(None);
 }

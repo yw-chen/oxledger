@@ -525,6 +525,29 @@ async fn reauth(
     Ok(Ok(Outcome::Reauthed { next }))
 }
 
+/// Signals that a concurrent sign-up claimed the same identity slot; the
+/// caller should retry in a fresh transaction.
+#[derive(Debug)]
+struct SignUpConflict;
+
+impl std::fmt::Display for SignUpConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sign-up identity conflict")
+    }
+}
+
+impl std::error::Error for SignUpConflict {}
+
+fn is_unique_violation(e: &anyhow::Error) -> bool {
+    if e.downcast_ref::<SignUpConflict>().is_some() {
+        return true;
+    }
+    if let Some(sqlx::Error::Database(dbe)) = e.downcast_ref::<sqlx::Error>() {
+        return dbe.code().as_deref() == Some("23505");
+    }
+    false
+}
+
 async fn sign_in(
     pool: &PgPool,
     policy: &SessionPolicy,
@@ -532,7 +555,29 @@ async fn sign_in(
     who: &Identity,
     next: String,
 ) -> Result<Result<Outcome, Refusal>> {
+    match sign_in_once(pool, policy, cfg, who, &next).await {
+        Err(e) if is_unique_violation(&e) => sign_in_once(pool, policy, cfg, who, &next).await,
+        other => other,
+    }
+}
+
+async fn sign_in_once(
+    pool: &PgPool,
+    policy: &SessionPolicy,
+    cfg: &GoogleSettings,
+    who: &Identity,
+    next: &str,
+) -> Result<Result<Outcome, Refusal>> {
     let mut tx = pool.begin().await?;
+    // Serialize concurrent first sign-ins for the same Google subject.
+    // READ COMMITTED sees committed rows after the lock, so the loser finds
+    // the identity row the winner inserted and takes the normal sign-in path.
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('oxledger.google.subject:' || $1, 0))",
+    )
+    .bind(&who.subject)
+    .execute(&mut *tx)
+    .await?;
     let linked: Option<(Uuid, String)> = sqlx::query_as(
         "SELECT p.id, p.status FROM user_identities i JOIN principals p ON p.id = i.user_id
           WHERE i.provider = 'google' AND i.subject = $1 AND p.kind = 'user'",
@@ -562,7 +607,10 @@ async fn sign_in(
                     let user = sign_up(&mut tx, who).await?;
                     let session = auth::session_for(&mut tx, policy, user, "google").await?;
                     tx.commit().await?;
-                    return Ok(Ok(Outcome::SignedIn { session, next }));
+                    return Ok(Ok(Outcome::SignedIn {
+                        session,
+                        next: next.to_string(),
+                    }));
                 }
                 if !cfg.setup_emails.is_empty() && !cfg.setup_emails.contains(&who.email) {
                     return Ok(Err(Refusal::SetupNotAllowed));
@@ -615,7 +663,10 @@ async fn sign_in(
     }
     let session = auth::session_for(&mut tx, policy, user, "google").await?;
     tx.commit().await?;
-    Ok(Ok(Outcome::SignedIn { session, next }))
+    Ok(Ok(Outcome::SignedIn {
+        session,
+        next: next.to_string(),
+    }))
 }
 
 /// Makes the user for a Google account nobody has seen: not an
@@ -628,7 +679,7 @@ async fn sign_up(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, who: &Identity)
         .next()
         .unwrap_or("")
         .chars()
-        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .filter(|c| crate::mentions::login_char(*c))
         .take(60)
         .collect();
     let base = if base.is_empty() {
@@ -663,14 +714,19 @@ async fn sign_up(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, who: &Identity)
         .bind(user)
         .execute(&mut **tx)
         .await?;
-    sqlx::query(
-        "INSERT INTO user_identities (provider, subject, user_id, email) VALUES ('google',$1,$2,$3)",
+    let n = sqlx::query(
+        "INSERT INTO user_identities (provider, subject, user_id, email) VALUES ('google',$1,$2,$3)
+         ON CONFLICT DO NOTHING",
     )
     .bind(&who.subject)
     .bind(user)
     .bind(&who.email)
     .execute(&mut **tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(anyhow::Error::new(SignUpConflict));
+    }
     auth::audit(
         tx,
         "google_signed_up",
