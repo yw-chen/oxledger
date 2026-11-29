@@ -4,7 +4,7 @@ import { defaultTimeZone, googleErrorText, googleStartUrl, setupProblems } from 
 
 describe('Google sign-in helpers', () => {
 	it('has a text for every refusal the server sends, and one for the rest', () => {
-		for (const code of ['not_configured', 'cancelled', 'state', 'exchange', 'unverified', 'domain', 'locked', 'other_account', 'setup_not_allowed', 'signed_out']) {
+		for (const code of ['not_configured', 'cancelled', 'state', 'exchange', 'unverified', 'domain', 'locked', 'busy', 'other_account', 'setup_not_allowed', 'signed_out']) {
 			const t = googleErrorText(code);
 			expect(t, code).toBeTruthy();
 			expect(t, code).not.toBe(googleErrorText('something_new'));

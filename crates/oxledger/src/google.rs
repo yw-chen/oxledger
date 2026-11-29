@@ -186,6 +186,8 @@ pub enum Refusal {
     Domain,
     /// The user is locked.
     Locked,
+    /// Another sign-in of the same Google account is still running; try again.
+    Busy,
     /// The user is linked to another Google account, or (step-up) this is
     /// not the signed-in person's Google account.
     OtherAccount,
@@ -205,6 +207,7 @@ impl Refusal {
             Refusal::Unverified => "unverified",
             Refusal::Domain => "domain",
             Refusal::Locked => "locked",
+            Refusal::Busy => "busy",
             Refusal::OtherAccount => "other_account",
             Refusal::SetupNotAllowed => "setup_not_allowed",
             Refusal::SignedOut => "signed_out",
@@ -538,14 +541,29 @@ impl std::fmt::Display for SignUpConflict {
 
 impl std::error::Error for SignUpConflict {}
 
-fn is_unique_violation(e: &anyhow::Error) -> bool {
-    if e.downcast_ref::<SignUpConflict>().is_some() {
-        return true;
-    }
-    if let Some(sqlx::Error::Database(dbe)) = e.downcast_ref::<sqlx::Error>() {
-        return dbe.code().as_deref() == Some("23505");
+/// True for the errors that indicate a concurrent sign-up race and are safe
+/// to retry in a fresh transaction.
+fn is_sign_up_race(e: &anyhow::Error) -> bool {
+    for cause in e.chain() {
+        if cause.downcast_ref::<SignUpConflict>().is_some() {
+            return true;
+        }
+        if let Some(sqlx::Error::Database(dbe)) = cause.downcast_ref::<sqlx::Error>()
+            && dbe.code().as_deref() == Some("23505")
+            && matches!(
+                dbe.constraint(),
+                Some("principals_email_key" | "user_identities_pkey")
+            )
+        {
+            return true;
+        }
     }
     false
+}
+
+enum Attempt {
+    Commit(Outcome),
+    Rollback(Refusal),
 }
 
 async fn sign_in(
@@ -555,20 +573,41 @@ async fn sign_in(
     who: &Identity,
     next: String,
 ) -> Result<Result<Outcome, Refusal>> {
-    match sign_in_once(pool, policy, cfg, who, &next).await {
-        Err(e) if is_unique_violation(&e) => sign_in_once(pool, policy, cfg, who, &next).await,
-        other => other,
+    let mut retried = false;
+    loop {
+        let mut tx = pool.begin().await?;
+        match attempt(&mut tx, policy, cfg, who, &next).await {
+            Ok(Attempt::Commit(outcome)) => {
+                tx.commit().await?;
+                return Ok(Ok(outcome));
+            }
+            Ok(Attempt::Rollback(refusal)) => {
+                tx.rollback().await?;
+                return Ok(Err(refusal));
+            }
+            Err(e) if !retried && is_sign_up_race(&e) => {
+                tx.rollback().await?;
+                retried = true;
+            }
+            Err(e) if crate::commands::is_lock_timeout(&e) => {
+                let _ = tx.rollback().await;
+                return Ok(Err(Refusal::Busy));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
-async fn sign_in_once(
-    pool: &PgPool,
+async fn attempt(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     policy: &SessionPolicy,
     cfg: &GoogleSettings,
     who: &Identity,
     next: &str,
-) -> Result<Result<Outcome, Refusal>> {
-    let mut tx = pool.begin().await?;
+) -> Result<Attempt> {
+    sqlx::query("SET LOCAL lock_timeout = '10s'")
+        .execute(&mut **tx)
+        .await?;
     // Serialize concurrent first sign-ins for the same Google subject.
     // READ COMMITTED sees committed rows after the lock, so the loser finds
     // the identity row the winner inserted and takes the normal sign-in path.
@@ -576,14 +615,14 @@ async fn sign_in_once(
         "SELECT pg_advisory_xact_lock(hashtextextended('oxledger.google.subject:' || $1, 0))",
     )
     .bind(&who.subject)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     let linked: Option<(Uuid, String)> = sqlx::query_as(
         "SELECT p.id, p.status FROM user_identities i JOIN principals p ON p.id = i.user_id
           WHERE i.provider = 'google' AND i.subject = $1 AND p.kind = 'user'",
     )
     .bind(&who.subject)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let (user, status) = match linked {
         Some(u) => u,
@@ -593,27 +632,26 @@ async fn sign_in_once(
                 "SELECT id, status FROM principals WHERE kind = 'user' AND email = $1 FOR UPDATE",
             )
             .bind(&who.email)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
             let Some((user, status)) = by_email else {
                 let any_user: bool = sqlx::query_scalar(
                     "SELECT EXISTS (SELECT 1 FROM principals WHERE kind = 'user')",
                 )
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
                 if any_user {
                     // Self sign-up: an ordinary user without a password,
                     // linked to this Google account from the start.
-                    let user = sign_up(&mut tx, who).await?;
-                    let session = auth::session_for(&mut tx, policy, user, "google").await?;
-                    tx.commit().await?;
-                    return Ok(Ok(Outcome::SignedIn {
+                    let user = sign_up(tx, who).await?;
+                    let session = auth::session_for(tx, policy, user, "google").await?;
+                    return Ok(Attempt::Commit(Outcome::SignedIn {
                         session,
                         next: next.to_string(),
                     }));
                 }
                 if !cfg.setup_emails.is_empty() && !cfg.setup_emails.contains(&who.email) {
-                    return Ok(Err(Refusal::SetupNotAllowed));
+                    return Ok(Attempt::Rollback(Refusal::SetupNotAllowed));
                 }
                 let ticket = secret();
                 sqlx::query(
@@ -625,10 +663,9 @@ async fn sign_in_once(
                 .bind(&who.email)
                 .bind(&who.name)
                 .bind(TICKET_TTL_MINUTES as i32)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
-                tx.commit().await?;
-                return Ok(Ok(Outcome::Setup {
+                return Ok(Attempt::Commit(Outcome::Setup {
                     ticket,
                     max_age_secs: TICKET_TTL_MINUTES * 60,
                 }));
@@ -641,14 +678,14 @@ async fn sign_in_once(
             .bind(&who.subject)
             .bind(user)
             .bind(&who.email)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?
             .rows_affected();
             if n == 0 {
-                return Ok(Err(Refusal::OtherAccount));
+                return Ok(Attempt::Rollback(Refusal::OtherAccount));
             }
             auth::audit(
-                &mut tx,
+                tx,
                 "google_linked",
                 Some(user),
                 Some(user),
@@ -659,11 +696,10 @@ async fn sign_in_once(
         }
     };
     if status != "active" {
-        return Ok(Err(Refusal::Locked));
+        return Ok(Attempt::Rollback(Refusal::Locked));
     }
-    let session = auth::session_for(&mut tx, policy, user, "google").await?;
-    tx.commit().await?;
-    Ok(Ok(Outcome::SignedIn {
+    let session = auth::session_for(tx, policy, user, "google").await?;
+    Ok(Attempt::Commit(Outcome::SignedIn {
         session,
         next: next.to_string(),
     }))
@@ -716,7 +752,7 @@ async fn sign_up(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, who: &Identity)
         .await?;
     let n = sqlx::query(
         "INSERT INTO user_identities (provider, subject, user_id, email) VALUES ('google',$1,$2,$3)
-         ON CONFLICT DO NOTHING",
+         ON CONFLICT (provider, subject) DO NOTHING",
     )
     .bind(&who.subject)
     .bind(user)

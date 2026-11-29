@@ -1031,15 +1031,12 @@ async fn concurrent_callbacks(
     results
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn google_sign_up_concurrent_first_sign_in() {
-    const N: usize = 8;
-    let pool = test_pool().await;
-    fresh(&pool).await;
-    let r = router(&pool);
-    // Site needs at least one user so self sign-up (not setup) applies.
+/// Creates the admin user and installs ConcurrentFake (no domain/setup
+/// restrictions) for the concurrent sign-in tests.
+async fn setup_concurrent(pool: &PgPool) -> (Router, Arc<ConcurrentFake>) {
+    let r = router(pool);
     auth::create_user_with(
-        &pool,
+        pool,
         NewUser {
             login: "admin",
             name: "Admin",
@@ -1050,7 +1047,6 @@ async fn google_sign_up_concurrent_first_sign_in() {
     )
     .await
     .unwrap();
-
     let fake = Arc::new(ConcurrentFake::default());
     google::install(Some(GoogleSettings {
         client_id: CLIENT.into(),
@@ -1059,6 +1055,16 @@ async fn google_sign_up_concurrent_first_sign_in() {
         setup_emails: vec![],
         api: fake.clone(),
     }));
+    (r, fake)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn google_sign_up_concurrent_first_sign_in() {
+    const N: usize = 8;
+    let pool = test_pool().await;
+    fresh(&pool).await;
+    // Site needs at least one user so self sign-up (not setup) applies.
+    let (r, fake) = setup_concurrent(&pool).await;
 
     let accounts: Vec<(String, String)> = (0..N)
         .map(|_| ("sub-race".to_string(), "race@example.com".to_string()))
@@ -1138,6 +1144,26 @@ async fn google_sign_up_concurrent_first_sign_in() {
         count(&pool, "SELECT count(*) FROM user_identities").await,
         1
     );
+    // Session ownership: the first session belongs to the race user.
+    let cookie = results[0].cookie(SESSION_COOKIE);
+    let sess = send(
+        &r,
+        "GET",
+        "/auth/session",
+        &[(SESSION_COOKIE, &cookie)],
+        None,
+    )
+    .await;
+    let expected_login: String = sqlx::query_scalar(
+        "SELECT login FROM principals WHERE email = 'race@example.com' AND kind = 'user'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        sess.body["data"]["login"].as_str(),
+        Some(expected_login.as_str())
+    );
 
     google::install(None);
 }
@@ -1147,28 +1173,7 @@ async fn google_sign_up_concurrent_same_email_other_accounts() {
     const N: usize = 8;
     let pool = test_pool().await;
     fresh(&pool).await;
-    let r = router(&pool);
-    auth::create_user_with(
-        &pool,
-        NewUser {
-            login: "admin",
-            name: "Admin",
-            password: Some(PW),
-            is_admin: true,
-            email: None,
-        },
-    )
-    .await
-    .unwrap();
-
-    let fake = Arc::new(ConcurrentFake::default());
-    google::install(Some(GoogleSettings {
-        client_id: CLIENT.into(),
-        client_secret: "secret-1".into(),
-        allowed_domains: vec![],
-        setup_emails: vec![],
-        api: fake.clone(),
-    }));
+    let (r, fake) = setup_concurrent(&pool).await;
 
     // Each trip uses a distinct subject but the same address, racing on the
     // principals_email_key partial unique index. The advisory lock is per
@@ -1248,6 +1253,282 @@ async fn google_sign_up_concurrent_same_email_other_accounts() {
         count(&pool, "SELECT count(*) FROM principals WHERE kind = 'user'").await,
         2
     );
+    // Session ownership: the signed-in session belongs to the shared principal.
+    let signed_in_resp = results
+        .iter()
+        .find(|resp| resp.location == signed_in_url)
+        .unwrap();
+    let cookie = signed_in_resp.cookie(SESSION_COOKIE);
+    let sess = send(
+        &r,
+        "GET",
+        "/auth/session",
+        &[(SESSION_COOKIE, &cookie)],
+        None,
+    )
+    .await;
+    let expected_login: String = sqlx::query_scalar(
+        "SELECT login FROM principals WHERE email = 'shared@example.com' AND kind = 'user'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        sess.body["data"]["login"].as_str(),
+        Some(expected_login.as_str())
+    );
+    let identity_subject: String = sqlx::query_scalar(
+        "SELECT i.subject FROM user_identities i
+           JOIN principals p ON p.id = i.user_id
+          WHERE p.email = 'shared@example.com'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        identity_subject.starts_with("sub-mail-"),
+        "identity: {identity_subject}"
+    );
 
+    google::install(None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn google_sign_up_concurrent_same_account_other_emails() {
+    const N: usize = 8;
+    let pool = test_pool().await;
+    fresh(&pool).await;
+    let (r, fake) = setup_concurrent(&pool).await;
+
+    // Same subject, different addresses: the advisory lock serializes these so
+    // the loser always finds the identity from the winner and signs in normally.
+    let accounts: Vec<(String, String)> = (0..N)
+        .map(|i| ("sub-shift".to_string(), format!("shift{i}@example.com")))
+        .collect();
+    let results = concurrent_callbacks(&r, &fake, &accounts).await;
+
+    for resp in &results {
+        assert_eq!(resp.location, format!("{ORIGIN}/"), "unexpected redirect");
+        assert!(
+            resp.cookies.contains_key(SESSION_COOKIE),
+            "missing session cookie"
+        );
+    }
+
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM user_identities WHERE subject = 'sub-shift'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM principals WHERE email LIKE 'shift%@example.com'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM principals WHERE kind = 'user'").await,
+        2
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM user_passwords up
+               JOIN principals p ON p.id = up.user_id
+              WHERE p.email LIKE 'shift%@example.com'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM auth_events ae
+               JOIN principals p ON p.id = ae.subject_id
+              WHERE ae.kind = 'google_signed_up' AND p.email LIKE 'shift%@example.com'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM browser_sessions
+              WHERE user_id = (
+                  SELECT id FROM principals
+                   WHERE email LIKE 'shift%@example.com' AND kind = 'user'
+              ) AND revoked_at IS NULL"
+        )
+        .await,
+        N as i64
+    );
+
+    google::install(None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn google_sign_in_waits_for_the_subject_lock() {
+    let pool = test_pool().await;
+    fresh(&pool).await;
+    let (r, fake) = setup_concurrent(&pool).await;
+
+    // must match google.rs
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('oxledger.google.subject:' || $1, 0))",
+    )
+    .bind("sub-wait")
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+
+    let s = send(&r, "GET", "/auth/google/start", &[], None).await;
+    assert_eq!(s.status, StatusCode::FOUND);
+    let challenge = param(&s.location, "code_challenge");
+    let nonce = param(&s.location, "nonce");
+    let oidc = s.cookie(OIDC_COOKIE);
+    let state = param(&s.location, "state");
+    fake.map
+        .lock()
+        .unwrap()
+        .insert(challenge, claims("sub-wait", "wait@example.com", &nonce));
+
+    let r2 = r.clone();
+    let oidc2 = oidc.clone();
+    let state2 = state.clone();
+    let handle = tokio::spawn(async move {
+        send(
+            &r2,
+            "GET",
+            &format!("/auth/google/callback?state={state2}&code=code-1"),
+            &[(OIDC_COOKIE, oidc2.as_str())],
+            None,
+        )
+        .await
+    });
+
+    let mut saw_contention = false;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks
+              WHERE locktype = 'advisory' AND NOT granted
+                AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if n >= 1 {
+            saw_contention = true;
+            break;
+        }
+    }
+    assert!(
+        saw_contention,
+        "callback should be waiting for the advisory lock"
+    );
+    assert!(!handle.is_finished(), "callback must still be running");
+
+    drop(holder);
+
+    let resp = handle.await.unwrap();
+    assert_eq!(
+        resp.location,
+        format!("{ORIGIN}/"),
+        "callback should sign in"
+    );
+    assert!(resp.cookies.contains_key(SESSION_COOKIE));
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM user_identities WHERE subject = 'sub-wait'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM principals WHERE email = 'wait@example.com' AND kind = 'user'"
+        )
+        .await,
+        1
+    );
+
+    google::install(None);
+}
+
+// This test takes about 10 s while it waits for the advisory lock to time out.
+#[tokio::test(flavor = "multi_thread")]
+async fn google_sign_in_lock_timeout_is_busy() {
+    let pool = test_pool().await;
+    fresh(&pool).await;
+    let (r, fake) = setup_concurrent(&pool).await;
+
+    // Acquire the advisory lock and keep holding it until the callback times out.
+    // must match google.rs
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('oxledger.google.subject:' || $1, 0))",
+    )
+    .bind("sub-busy")
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+
+    let s = send(&r, "GET", "/auth/google/start", &[], None).await;
+    let challenge = param(&s.location, "code_challenge");
+    let nonce = param(&s.location, "nonce");
+    let oidc = s.cookie(OIDC_COOKIE);
+    let state = param(&s.location, "state");
+    fake.map
+        .lock()
+        .unwrap()
+        .insert(challenge, claims("sub-busy", "busy@example.com", &nonce));
+
+    let r2 = r.clone();
+    let oidc2 = oidc.clone();
+    let state2 = state.clone();
+    let handle = tokio::spawn(async move {
+        send(
+            &r2,
+            "GET",
+            &format!("/auth/google/callback?state={state2}&code=code-1"),
+            &[(OIDC_COOKIE, oidc2.as_str())],
+            None,
+        )
+        .await
+    });
+
+    let resp = handle.await.unwrap();
+    assert_eq!(
+        resp.location,
+        format!("{ORIGIN}/login?google_error=busy"),
+        "lock timeout must map to busy"
+    );
+    assert!(!resp.cookies.contains_key(SESSION_COOKIE));
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM principals WHERE email = 'busy@example.com'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM user_identities WHERE subject = 'sub-busy'"
+        )
+        .await,
+        0
+    );
+
+    drop(holder);
     google::install(None);
 }
